@@ -4,9 +4,12 @@ from pathlib import Path
 import logging
 from datetime import datetime
 
-logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent
 ORDERS_PATH = BASE_DIR / "data" / "orders.json"
+
+# Cache the JSON dataset in memory rather than re-reading it on every lookup.
+_orders_cache = None
 
 
 def normalize_order_id(order_id):
@@ -14,12 +17,17 @@ def normalize_order_id(order_id):
     order_id = re.sub(r"[^\w-]", "", order_id)
     return order_id
 
-logging.info("Order ID normalization function loaded successfully.")
-def load_orders():
-    with open(ORDERS_PATH, "r", encoding="utf-8") as file:
-        return json.load(file)
 
-logging.info("Orders loaded successfully.")
+def load_orders():
+    global _orders_cache
+
+    if _orders_cache is None:
+        with open(ORDERS_PATH, "r", encoding="utf-8") as file:
+            _orders_cache = json.load(file)
+
+    return _orders_cache
+
+
 def lookup_order(order_id):
     data = load_orders()
     normalized_id = normalize_order_id(order_id)
@@ -34,7 +42,7 @@ def lookup_order(order_id):
                     {
                         "name": item["name"],
                         "quantity": item["quantity"],
-                        "final_sale": item["final_sale"]
+                        "final_sale": item["final_sale"],
                     }
                     for item in order["items"]
                 ],
@@ -46,18 +54,19 @@ def lookup_order(order_id):
                 "carrier": order["carrier"],
                 "tracking_number": order["tracking_number"],
                 "estimated_delivery": order["estimated_delivery"],
-                "customer_safe_message": order["customer_safe_message"]
+                "customer_safe_message": order["customer_safe_message"],
             }
 
     return None
 
-logging.info("Order lookup function loaded successfully.")
+
 def get_order_status(order):
     if order is None:
         return (
-            "The order was not found. Please check the order ID or contact support."
+            "The order was not found. "
             "Please check the order ID or contact support."
         )
+
     status = order["status"]
 
     if status == "cancelled":
@@ -81,11 +90,9 @@ def get_order_status(order):
 
         delivery_date = datetime.strptime(
             estimated_delivery,
-            "%Y-%m-%d"
+            "%Y-%m-%d",
         ).strftime("%B %d, %Y")
 
-
-        
         return (
             f"The order has shipped with {carrier} and is currently "
             f"estimated to arrive on {delivery_date}."
@@ -93,15 +100,7 @@ def get_order_status(order):
 
     return order["customer_safe_message"]
 
-logging.info("Order status retrieval function loaded successfully.")
-if __name__ == "__main__":
-   if __name__ == "__main__":
-    order = lookup_order("ORD-1007")
 
-    print("ORDER:", order)
-    print("ETA VALUE:", order.get("estimated_delivery") if order else None)
-    print(
-        "ETA TYPE:",
-        type(order.get("estimated_delivery")) if order else type(None),
-    )
+if __name__ == "__main__":
+    order = lookup_order("ORD-1007")
     print("STATUS RESPONSE:", get_order_status(order))

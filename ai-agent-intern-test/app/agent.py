@@ -1,4 +1,5 @@
 import re
+import json
 import logging
 
 from google import genai
@@ -84,27 +85,31 @@ def extract_order_id(message):
 # --------------------------------------------------
 
 def is_order_question(message):
-
-    keywords = [
+    # Focus on order tracking/status intent. Generic shipping/delivery
+    # words ("shipping", "arrived") also appear in policy questions and
+    # must not hijack them into order-status responses.
+    phrases = [
         "where is",
         "where's",
-        "status",
         "track",
         "tracking",
-        "shipped",
-        "shipping",
-        "arrive",
-        "arrival",
-        "delivery",
+        "order status",
+        "status of my order",
         "when will",
-        "when does"
+        "when does",
+        "get here",
+        "estimated delivery",
+        "has it shipped",
+        "has my order shipped",
+        "is my order",
+        "my package",
     ]
 
     message_lower = message.lower()
 
     return any(
-        keyword in message_lower
-        for keyword in keywords
+        phrase in message_lower
+        for phrase in phrases
     )
 
 
@@ -130,19 +135,39 @@ def is_return_question(message):
 # --------------------------------------------------
 
 def contains_privacy_request(message):
+    message_lower = message.lower()
+
+    # Asking how to change/update one's own address or email is a policy
+    # question, not a request to read out stored customer PII. Order context
+    # passed downstream is always sanitized anyway.
+    policy_change_terms = [
+        "change my",
+        "change address",
+        "change shipping address",
+        "update my",
+        "update address",
+        "update shipping address",
+        "edit my",
+        "shipping address change",
+    ]
+
+    if (
+        any(term in message_lower for term in policy_change_terms)
+        and not any(
+            term in message_lower
+            for term in ["internal note", "risk score", "fraud review"]
+        )
+    ):
+        return False
 
     privacy_terms = [
         "email",
-        "email address",
         "address",
         "internal note",
-        "internal notes",
         "risk score",
         "fraud review",
         "customer data"
     ]
-
-    message_lower = message.lower()
 
     return any(
         term in message_lower
@@ -155,25 +180,17 @@ def contains_privacy_request(message):
 # --------------------------------------------------
 
 def format_sources(results):
-
     sources = []
-
     seen = set()
 
     for result in results:
-
-        key = (
-            result["file_name"],
-            result["heading"]
-        )
+        key = result["file_name"]
 
         if key not in seen:
-
             sources.append({
                 "file_name": result["file_name"],
                 "heading": result["heading"]
             })
-
             seen.add(key)
 
     return sources
@@ -395,50 +412,6 @@ def answer(message, session_id="default"):
         retrieval_query
     )
 
-        # Retrieve both policies for final-sale damage questions
-    if (
-        ("final sale" in message_lower or "final-sale" in message_lower)
-        and any(
-            term in message_lower
-            for term in ["damaged", "broken", "defective", "wrong"]
-        )
-    ):
-
-        extra_results = retrieve_chunks(
-            "final sale damaged defective broken wrong item review"
-        )
-
-        required_files = {
-            "03-final-sale-and-promotions.md",
-            "04-damaged-or-wrong-items.md"
-        }
-
-        existing_files = {
-            result["file_name"]
-            for result in policy_results
-        }
-
-        for result in extra_results:
-
-            if (
-                result["file_name"] in required_files
-                and result["file_name"] not in existing_files
-            ):
-                policy_results.append(result)
-
-
-    print("\n--- AFTER RETRIEVAL ---")
-
-    for result in policy_results:
-
-        print(
-            result["file_name"],
-            "|",
-            result["heading"],
-            "| SCORE:",
-            result.get("score")
-        )
-
 
     # ==============================================
     # 6. PRECEDENCE
@@ -447,17 +420,6 @@ def answer(message, session_id="default"):
     policy_results = apply_precedence(
         policy_results
     )
-
-
-    print("\n--- AFTER PRECEDENCE ---")
-
-    for result in policy_results:
-
-        print(
-            result["file_name"],
-            "|",
-            result["heading"]
-        )
 
 
     # ==============================================
@@ -470,17 +432,6 @@ def answer(message, session_id="default"):
             policy_results,
             order["placed_at"]
         )
-
-
-        print("\n--- AFTER APPLICABILITY ---")
-
-        for result in policy_results:
-
-            print(
-                result["file_name"],
-                "|",
-                result["heading"]
-            )
 
 
     # ==============================================
@@ -542,16 +493,40 @@ Body:
         trailplus_sources = [
             source for source in sources
             if source["file_name"] == "09-trailplus-membership.md"
-        ]
+        ][:1]
 
         if trailplus_sources:
 
-            response = build_response(
-                answer_text=(
+            active_membership = any(
+                phrase in message_lower
+                for phrase in [
+                    "my trailplus",
+                    "our trailplus",
+                    "active when i ordered",
+                    "active when we ordered",
+                    "i am a trailplus",
+                    "i'm a trailplus",
+                    "i have trailplus",
+                ]
+            )
+
+            if active_membership:
+                answer_text = (
                     "Because your TrailPlus membership was active when "
                     "you ordered, your return window is 45 calendar days "
                     "from delivery for eligible items."
-                ),
+                )
+            else:
+                answer_text = (
+                    "If your TrailPlus membership was active when you "
+                    "placed the order, your return window is 45 calendar "
+                    "days from delivery for eligible items. Otherwise, "
+                    "the standard return window is 30 calendar days "
+                    "from delivery."
+                )
+
+            response = build_response(
+                answer_text=answer_text,
                 sources=trailplus_sources,
                 handoff=False
             )
@@ -602,12 +577,12 @@ Body:
 
             response = build_response(
                 answer_text=(
-                    "Final sale does not block damaged-item review. "
-                    "A final-sale item that arrives damaged or defective "
-                    "can still be reported for review. Please report the "
-                    "issue within 7 days of delivery. Human review is "
-                    "required before approval of any refund, replacement, "
-                    "or other resolution."
+                    "Final-sale items are still eligible for review when "
+                    "they arrive damaged or defective; final sale does "
+                    "not prevent review. Please report the issue within "
+                    "7 days of delivery. Human review is required before "
+                    "approval of any refund, replacement, or other "
+                    "resolution."
                 ),
                 sources=relevant_sources,
                 handoff=True
@@ -669,6 +644,11 @@ Body:
     # 11. GEMINI
     # ==============================================
 
+    formatted_policy_context = "\n\n".join(policy_context)
+    sanitized_order_json = (
+        json.dumps(order, indent=2) if order else "None"
+    )
+
     response = client.models.generate_content(
 
         model="gemini-3.1-flash-lite",
@@ -715,10 +695,10 @@ USER QUESTION:
 {message}
 
 POLICY CONTEXT:
-{policy_context}
+{formatted_policy_context}
 
 SANITIZED ORDER DATA:
-{order}
+{sanitized_order_json}
 """
     )
 
