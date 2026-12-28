@@ -45,6 +45,9 @@ htmlcov/
 .env.*
 *.pem
 
+# Nested standalone clone (tracked in its own repository)
+ai-agent-intern-test/Rag-project/
+
 # Jupyter
 .ipynb_checkpoints/
 
